@@ -444,6 +444,15 @@ input:focus{border-color:var(--accent)}
     <h2>文件收件箱<span class="spacer"></span>
       <button class="icon-btn" data-close>关闭</button>
     </h2>
+    <button class="btn" id="btnSendBoxToggle">📤 发信箱 · 给电脑发文件</button>
+    <div id="sendBoxPanel" hidden style="margin:10px 0 14px">
+      <div class="hint">选手机里的照片/文档发给电脑（单个 ≤ 20 MB、合计 ≤ 30 MB）；电脑端「文件」页的「手机发来的文件」里下载。</div>
+      <input type="file" id="sendBoxFiles" multiple style="margin:8px 0">
+      <input type="text" id="sendBoxNote" placeholder="附言（可选）" style="width:100%;box-sizing:border-box;margin-bottom:8px">
+      <button class="btn" id="btnSendBoxSend">发送到电脑</button>
+      <div class="hint" id="sendBoxHint"></div>
+      <div id="sendBoxHistory"></div>
+    </div>
     <div class="hint" id="filesHint">正在读取…</div>
     <div id="filesList"></div>
     <button class="btn ghost" id="btnFilesRefresh">刷新</button>
@@ -1360,6 +1369,103 @@ input:focus{border-color:var(--accent)}
         });
     }
   }
+
+  // ---------- 发信箱（手机 → 电脑文件） ----------
+  function sendBoxHistory() {
+    var h = lsGet('iv.sendBoxHistory', []);
+    return Array.isArray(h) ? h : [];
+  }
+  function sendBoxSafeName(n) {
+    return String(n || 'file').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '_').slice(0, 120) || 'file';
+  }
+  function readFileB64(file) {
+    return new Promise(function (resolve, reject) {
+      var fr = new FileReader();
+      fr.onload = function () {
+        var s = String(fr.result || '');
+        var i = s.indexOf(',');
+        resolve(i >= 0 ? s.slice(i + 1) : s);
+      };
+      fr.onerror = function () { reject(new Error('读文件失败')); };
+      fr.readAsDataURL(file);
+    });
+  }
+  function renderSendBoxHistory() {
+    var box = $('#sendBoxHistory');
+    if (!box) return;
+    var h = sendBoxHistory();
+    if (!h.length) { box.innerHTML = ''; return; }
+    box.innerHTML = '<div class="hint" style="margin-top:8px">我发给电脑的文件：</div>' + h.map(function (x) {
+      return '<div class="file-item"><div class="file-main">' +
+        '<div class="file-name">' + escapeHtml((x.files || []).join('、')) + '</div>' +
+        '<div class="file-meta">' + escapeHtml(x.time || '') + (x.note ? ' · ' + escapeHtml(x.note) : '') +
+        ' · 已发到电脑</div></div></div>';
+    }).join('');
+  }
+  function sendBoxSend() {
+    var inp = $('#sendBoxFiles');
+    var hint = $('#sendBoxHint');
+    var btn = $('#btnSendBoxSend');
+    var files = inp && inp.files ? Array.prototype.slice.call(inp.files) : [];
+    if (!hint) return;
+    if (!files.length) { hint.textContent = '先选要发给电脑的文件'; return; }
+    if (!cfg || !cfg.token) { hint.textContent = '先在设置里填 GitHub 令牌'; return; }
+    var total = 0;
+    for (var i = 0; i < files.length; i++) {
+      if (files[i].size > 20 * 1024 * 1024) { hint.textContent = '单个文件不能超过 20 MB：' + files[i].name; return; }
+      total += files[i].size;
+    }
+    if (total > 30 * 1024 * 1024) { hint.textContent = '一次合计不能超过 30 MB'; return; }
+    var note = ($('#sendBoxNote') && $('#sendBoxNote').value || '').trim();
+    var d = new Date();
+    var id = 'pf-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' +
+      pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '-' +
+      Math.random().toString(36).slice(2, 6);
+    var metas = [], used = {};
+    var chain = Promise.resolve();
+    if (btn) btn.disabled = true;
+    files.forEach(function (f, idx) {
+      chain = chain.then(function () {
+        hint.textContent = '上传 ' + (idx + 1) + '/' + files.length + '：' + f.name;
+        return readFileB64(f).then(function (b64) {
+          var nm = sendBoxSafeName(f.name);
+          if (used[nm]) nm = (idx + 1) + '_' + nm;
+          used[nm] = 1;
+          return putFile('files_inbox/' + id + '/' + nm, b64, 'phone file ' + id).then(function () {
+            metas.push({ name: nm, size: f.size, path: 'files_inbox/' + id + '/' + nm });
+          });
+        });
+      });
+    });
+    chain.then(function () {
+      var meta = { id: id, from: 'phone', time: fmtTime(d), ts: d.getTime(), note: note, files: metas };
+      return putFile('files_inbox/' + id + '/meta.json', b64encodeUtf8(JSON.stringify(meta, null, 2)), 'phone files meta ' + id);
+    }).then(function () {
+      var h = sendBoxHistory();
+      h.unshift({ id: id, time: fmtTime(d), note: note, files: metas.map(function (x) { return x.name; }), status: 'sent' });
+      lsSet('iv.sendBoxHistory', h.slice(0, 30));
+      renderSendBoxHistory();
+      if (inp) inp.value = '';
+      var nt = $('#sendBoxNote'); if (nt) nt.value = '';
+      hint.textContent = '已发送到电脑 ✓';
+      setStatus('文件已发给电脑', 'ok');
+      if (btn) btn.disabled = false;
+    }).catch(function (e) {
+      hint.textContent = '发送失败：' + ((e && e.message) || e);
+      if (btn) btn.disabled = false;
+    });
+  }
+  (function setupSendBox() {
+    var tg = $('#btnSendBoxToggle');
+    if (tg) tg.addEventListener('click', function () {
+      var p = $('#sendBoxPanel');
+      if (!p) return;
+      p.hidden = !p.hidden;
+      if (!p.hidden) renderSendBoxHistory();
+    });
+    var sb = $('#btnSendBoxSend');
+    if (sb) sb.addEventListener('click', sendBoxSend);
+  })();
 
   if ($('#btnFiles')) $('#btnFiles').addEventListener('click', function () {
     openSheet('#sheetFiles');
@@ -2944,7 +3050,12 @@ input:focus{border-color:var(--accent)}
     var box = $('#projSups');
     if (!box) return;
     var sups = host.supervisors || [];
-    var html = '<div class="proj-crumb">' + escapeHtml(host.name || host.id) + ' 的主管</div>';
+    var html = '<div class="proj-crumb">' + escapeHtml(host.name || host.id) + ' 的主管</div>' +
+      '<div class="proj-sup-block"><button class="proj-card proj-daily" data-daily="1">' +
+      '<div class="proj-card-ico sup">💬</div>' +
+      '<div class="proj-card-main"><div class="proj-card-title">日常聊天</div>' +
+      '<div class="proj-card-sub">正常交流聊天，不生成任务、不走主管</div></div>' +
+      '<div class="proj-card-arrow">›</div></button></div>';
     sups.forEach(function (s, i) {
       var ws = s.workers || [];
       html += '<div class="proj-sup-block">' +
@@ -2986,12 +3097,28 @@ input:focus{border-color:var(--accent)}
         setStatus('员工由主管派活，请在主管对话里下指令', 'warn');
       });
     });
+    var dailyBtn = box.querySelector('.proj-card[data-daily]');
+    if (dailyBtn) dailyBtn.addEventListener('click', function () { openProjDaily(host); });
     var bk = $('#projBackHosts');
     if (bk) bk.onclick = function () { projShow('hosts'); };
   }
 
+  function openProjDaily(host) {
+    proj.sup = { key: '__daily__', name: '日常聊天', daily: true };
+    proj.host = host || proj.host || PROJ_DEFAULT_HOST;
+    var t = $('#projChatTitle'), sub = $('#projChatSub');
+    if (t) t.textContent = '日常聊天';
+    if (sub) sub.textContent = (proj.host.name || proj.host.id || '主机') + ' · 普通交流（不生成任务）';
+    var inp = $('#projInput'); if (inp) { inp.value = ''; inp.placeholder = '随便聊点什么…（直接进电脑信箱，不走主管）'; }
+    renderProjChat();
+    projShow('chat');
+    resumeProjPending();
+    startProjPoll();
+  }
+
   function openProjChat(key, name, host) {
-    proj.sup = { key: key, name: name || key };
+    proj.sup = { key: key, name: name || key, daily: false };
+    var pin = $('#projInput'); if (pin) pin.placeholder = '给主管发指令…（每条会生成一个任务）';
     proj.host = host || proj.host || PROJ_DEFAULT_HOST;
     var t = $('#projChatTitle'), sub = $('#projChatSub');
     if (t) t.textContent = name || key;
@@ -3009,8 +3136,9 @@ input:focus{border-color:var(--accent)}
     if (!box || !proj.sup) return;
     var rows = projChatList(proj.sup.key);
     if (!rows.length) {
-      box.innerHTML = '<div class="proj-empty">给「' + escapeHtml(proj.sup.name) +
-        '」发第一条指令吧。<br>每条消息会在电脑上生成一个任务，主管回复后这里会出现结果。</div>';
+      box.innerHTML = '<div class="proj-empty">' + (proj.sup.daily
+        ? '这里只聊天，不发任务；消息会进电脑信箱，电脑回复后显示在这里。'
+        : '给「' + escapeHtml(proj.sup.name) + '」发第一条指令吧。<br>每条消息会在电脑上生成一个任务，主管回复后这里会出现结果。') + '</div>';
       return;
     }
     box.innerHTML = rows.map(function (m) {
@@ -3035,6 +3163,7 @@ input:focus{border-color:var(--accent)}
     var text = (el && el.value || '').trim();
     if (!text) { setStatus('先写点内容', 'warn'); return; }
     if (!cfg || !cfg.token) { setStatus('还没接仓库，发不出去', 'err'); return; }
+    if (proj.sup.daily) { sendProjDaily(text, el, $('#projSend')); return; }
     var btn = $('#projSend'); if (btn) btn.disabled = true;
     var id = projTaskId();
     var now = new Date();
@@ -3070,6 +3199,81 @@ input:focus{border-color:var(--accent)}
         rs.push({ role: 'sys', text: '发送失败：' + ((e && e.message) || e), taskId: id, status: 'failed' });
         saveProjChats(); renderProjChat();
       });
+  }
+
+  function dailyLetterId() {
+    var d = new Date();
+    return 'pc-' + d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + '-' +
+      pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds()) + '-' +
+      Math.random().toString(36).slice(2, 6);
+  }
+
+  function sendProjDaily(text, el, btn) {
+    var id = dailyLetterId();
+    var now = new Date();
+    var rows = projChatList('__daily__');
+    rows.push({ role: 'user', text: text, time: fmtTime(now), letterId: id });
+    rows.push({ role: 'sys', text: '已发给电脑，等回复…', letterId: id, status: 'waiting' });
+    if (rows.length > 200) rows = rows.slice(-200);
+    projChats['__daily__'] = rows;
+    saveProjChats();
+    renderProjChat();
+    if (el) el.value = '';
+    if (btn) btn.disabled = true;
+    var note = '【日常聊天 · 不生成任务】\n\n' + text;
+    var meta = { id: id, from: 'phone', reason: '日常聊天（项目模式）', time: fmtTime(now),
+      ts: now.getTime(), source: 'daily_chat', daily: true };
+    putFile('inbox/' + id + '/note.md', b64encodeUtf8(note), 'daily ' + id)
+      .then(function () {
+        return putFile('inbox/' + id + '/meta.json',
+          b64encodeUtf8(JSON.stringify(meta, null, 2)), 'daily meta ' + id);
+      })
+      .then(function () {
+        if (btn) btn.disabled = false;
+        setStatus('已发给电脑，等回复', 'ok');
+        setTimeout(function () { pollDailyLetter(id); }, 1500);
+      })
+      .catch(function (e) {
+        if (btn) btn.disabled = false;
+        var rs = projChatList('__daily__');
+        rs.push({ role: 'sys', text: '发送失败：' + ((e && e.message) || e), letterId: id, status: 'failed' });
+        saveProjChats(); renderProjChat();
+      });
+  }
+
+  function updateDaily(letterId, status, reply) {
+    var rows = projChatList('__daily__');
+    var changed = false;
+    for (var i = 0; i < rows.length; i++) {
+      var m = rows[i];
+      if (m.letterId !== letterId) continue;
+      if (m.role === 'sys') {
+        if (status === 'done') { m.text = '电脑已回复'; m.status = 'done'; }
+        if (status === 'failed') { m.text = '回复失败'; m.status = 'failed'; }
+        changed = true;
+      }
+    }
+    if (status === 'done' && reply) {
+      var has = rows.some(function (x) { return x.role === 'sup' && x.letterId === letterId; });
+      if (!has) {
+        rows.push({ role: 'sup', text: reply, letterId: letterId, status: 'done', who: '电脑', time: fmtTime(new Date()) });
+        changed = true;
+      }
+    }
+    if (changed) { projChats['__daily__'] = rows.slice(-200); saveProjChats(); }
+    if (proj.sup && proj.sup.daily) renderProjChat();
+  }
+
+  function pollDailyLetter(letterId) {
+    if (!cfg || !cfg.token) return Promise.resolve(false);
+    return gh(contentApi('outbox/' + letterId + '.md') + '?ref=' + encodeURIComponent(cfg.branch))
+      .then(function (r) {
+        var txt = '';
+        try { txt = b64decodeUtf8(r.content || ''); } catch (e) { txt = ''; }
+        if (!txt) return false;
+        updateDaily(letterId, 'done', txt);
+        return true;
+      }, function () { return false; });
   }
 
   function updateProjTask(taskId, status, reply, error) {
@@ -3113,6 +3317,12 @@ input:focus{border-color:var(--accent)}
 
   function resumeProjPending() {
     if (!proj.sup) return;
+    if (proj.sup.daily) {
+      projChatList('__daily__').forEach(function (m) {
+        if (m.role === 'sys' && m.letterId && m.status !== 'done' && m.status !== 'failed') pollDailyLetter(m.letterId);
+      });
+      return;
+    }
     projChatList(proj.sup.key).forEach(function (m) {
       if (m.role === 'sys' && m.taskId && m.status !== 'done' && m.status !== 'failed') pollProjTask(m.taskId);
     });
@@ -3123,6 +3333,12 @@ input:focus{border-color:var(--accent)}
     projPollTimer = setInterval(function () {
       var sheet = $('#sheetProject');
       if (document.hidden || !sheet || sheet.hidden || proj.view !== 'chat' || !proj.sup) return;
+      if (proj.sup.daily) {
+        projChatList('__daily__').forEach(function (m) {
+          if (m.role === 'sys' && m.letterId && m.status !== 'done' && m.status !== 'failed') pollDailyLetter(m.letterId);
+        });
+        return;
+      }
       projChatList(proj.sup.key).forEach(function (m) {
         if (m.role === 'sys' && m.taskId && m.status !== 'done' && m.status !== 'failed') pollProjTask(m.taskId);
       });
