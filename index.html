@@ -1378,6 +1378,16 @@ input:focus{border-color:var(--accent)}
   function sendBoxSafeName(n) {
     return String(n || 'file').replace(/[\\/:*?"<>|]/g, '_').replace(/^\.+/, '_').slice(0, 120) || 'file';
   }
+  function putFileRetry(path, b64, message, tries) {
+    tries = tries || 4;
+    function attempt(n) {
+      return putFile(path, b64, message).catch(function (e) {
+        if (n >= tries) throw e;
+        return new Promise(function (r) { setTimeout(r, 700 * n); }).then(function () { return attempt(n + 1); });
+      });
+    }
+    return attempt(1);
+  }
   function readFileB64(file) {
     return new Promise(function (resolve, reject) {
       var fr = new FileReader();
@@ -1431,7 +1441,7 @@ input:focus{border-color:var(--accent)}
           var nm = sendBoxSafeName(f.name);
           if (used[nm]) nm = (idx + 1) + '_' + nm;
           used[nm] = 1;
-          return putFile('files_inbox/' + id + '/' + nm, b64, 'phone file ' + id).then(function () {
+          return putFileRetry('files_inbox/' + id + '/' + nm, b64, 'phone file ' + id, 4).then(function () {
             metas.push({ name: nm, size: f.size, path: 'files_inbox/' + id + '/' + nm });
           });
         });
@@ -1439,7 +1449,7 @@ input:focus{border-color:var(--accent)}
     });
     chain.then(function () {
       var meta = { id: id, from: 'phone', time: fmtTime(d), ts: d.getTime(), note: note, files: metas };
-      return putFile('files_inbox/' + id + '/meta.json', b64encodeUtf8(JSON.stringify(meta, null, 2)), 'phone files meta ' + id);
+      return putFileRetry('files_inbox/' + id + '/meta.json', b64encodeUtf8(JSON.stringify(meta, null, 2)), 'phone files meta ' + id, 4);
     }).then(function () {
       var h = sendBoxHistory();
       h.unshift({ id: id, time: fmtTime(d), note: note, files: metas.map(function (x) { return x.name; }), status: 'sent' });
@@ -3009,6 +3019,7 @@ input:focus{border-color:var(--accent)}
     openSheet('#sheetProject');
     projShow('hosts');
     loadProjHosts();
+    flushProjPending();
     maybeStartProjNotify(true);
     updateProjNotifyBtn();
   }
@@ -3181,23 +3192,80 @@ input:focus{border-color:var(--accent)}
     saveProjChats();
     renderProjChat();
     if (el) el.value = '';
-    putFile('proj_inbox/' + id + '/note.md', b64encodeUtf8(text), 'proj ' + id)
+    var pmeta = {
+      id: id, supKey: proj.sup.key, meta: meta,
+      metaB64: b64encodeUtf8(JSON.stringify(meta, null, 2)),
+      noteB64: b64encodeUtf8(text)
+    };
+    var pend = projPendingList();
+    pend.unshift(pmeta);
+    saveProjPending(pend.slice(0, 30));
+    sendProjectPending(pmeta, btn);
+  }
+
+  function projPendingList() {
+    var a = lsGet('iv.projPending', []);
+    return Array.isArray(a) ? a : [];
+  }
+  function saveProjPending(a) { lsSet('iv.projPending', a || []); }
+  function removeProjPending(id) {
+    saveProjPending(projPendingList().filter(function (x) { return x.id !== id; }));
+  }
+  function setProjRowStatus(taskId, text, status) {
+    Object.keys(projChats).forEach(function (key) {
+      var rows = projChats[key] || [];
+      var changed = false;
+      rows.forEach(function (m) {
+        if (m.role === 'sys' && m.taskId === taskId) { m.text = text; m.status = status; changed = true; }
+      });
+      if (changed) projChats[key] = rows;
+    });
+    saveProjChats();
+    if (proj.sup && !proj.sup.daily) renderProjChat();
+  }
+  function sendProjectPending(p, btn) {
+    putFileRetry('proj_inbox/' + p.id + '/meta.json', p.metaB64, 'proj meta ' + p.id, 4)
       .then(function () {
-        return putFile('proj_inbox/' + id + '/meta.json',
-          b64encodeUtf8(JSON.stringify(meta, null, 2)), 'proj meta ' + id);
+        return putFileRetry('proj_inbox/' + p.id + '/note.md', p.noteB64, 'proj ' + p.id, 4);
       })
       .then(function () {
+        removeProjPending(p.id);
+        setProjRowStatus(p.id, '已发给主管，排队中…', 'queued');
         if (btn) btn.disabled = false;
-        setStatus('已发给 ' + proj.sup.name + '，等主管回复', 'ok');
+        setStatus('已发给主管，等主管回复', 'ok');
         startProjPoll();
         maybeStartProjNotify(true);
-        setTimeout(function () { pollProjTask(id); }, 1500);
+        setTimeout(function () { pollProjTask(p.id); }, 1500);
       })
       .catch(function (e) {
         if (btn) btn.disabled = false;
-        var rs = projChatList(proj.sup.key);
-        rs.push({ role: 'sys', text: '发送失败：' + ((e && e.message) || e), taskId: id, status: 'failed' });
-        saveProjChats(); renderProjChat();
+        setProjRowStatus(p.id, '发送失败，已暂存，稍后自动重试…', 'pending');
+        setStatus('发送失败，已暂存，稍后自动重试', 'warn');
+        setTimeout(flushProjPending, 5000);
+      });
+  }
+  var projFlushing = false;
+  function flushProjPending() {
+    if (projFlushing) return;
+    var list = projPendingList();
+    if (!list.length) return;
+    projFlushing = true;
+    var p = list[0];
+    putFileRetry('proj_inbox/' + p.id + '/meta.json', p.metaB64, 'proj meta ' + p.id, 2)
+      .then(function () {
+        return putFileRetry('proj_inbox/' + p.id + '/note.md', p.noteB64, 'proj ' + p.id, 2);
+      })
+      .then(function () {
+        removeProjPending(p.id);
+        setProjRowStatus(p.id, '已发给主管，排队中…', 'queued');
+        pollProjTask(p.id);
+      })
+      .catch(function () {
+        setTimeout(flushProjPending, 10000);
+      })
+      .then(function () {
+        projFlushing = false;
+        if (projPendingList().length) setTimeout(flushProjPending, 3000);
       });
   }
 
@@ -3223,10 +3291,10 @@ input:focus{border-color:var(--accent)}
     var note = '【日常聊天 · 不生成任务】\n\n' + text;
     var meta = { id: id, from: 'phone', reason: '日常聊天（项目模式）', time: fmtTime(now),
       ts: now.getTime(), source: 'daily_chat', daily: true };
-    putFile('inbox/' + id + '/note.md', b64encodeUtf8(note), 'daily ' + id)
+    putFileRetry('inbox/' + id + '/note.md', b64encodeUtf8(note), 'daily ' + id, 4)
       .then(function () {
-        return putFile('inbox/' + id + '/meta.json',
-          b64encodeUtf8(JSON.stringify(meta, null, 2)), 'daily meta ' + id);
+        return putFileRetry('inbox/' + id + '/meta.json',
+          b64encodeUtf8(JSON.stringify(meta, null, 2)), 'daily meta ' + id, 3);
       })
       .then(function () {
         if (btn) btn.disabled = false;
@@ -3331,6 +3399,7 @@ input:focus{border-color:var(--accent)}
   function startProjPoll() {
     if (projPollTimer) return;
     projPollTimer = setInterval(function () {
+      if (projPendingList().length) flushProjPending();
       var sheet = $('#sheetProject');
       if (document.hidden || !sheet || sheet.hidden || proj.view !== 'chat' || !proj.sup) return;
       if (proj.sup.daily) {
